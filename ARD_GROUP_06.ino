@@ -1,234 +1,160 @@
-#define IR_USE_AVR_TIMER2
-#include <Wire.h>
-#include <LiquidCrystal_I2C.h>
-#include <VL53L1X.h>
-#include <Servo.h>
-#include <IRremote.hpp>
+#include <Encoder.h>
+#include <math.h>
 
-// --- Pin Assignments ---
-int btnPin    = 2;
-int buzzerPin = 3;
-int servoPin  = 6;
-int ledPin    = 7;
-int trigPin   = 8;
-int echoPin   = 9;
-int irPin     = 11;
+// הגדרת פינים לדרייבר המנוע (H-Bridge) בהתאם למצגת המעבדה
+#define enA 9        // פין PWM למהירות (חובה פין עם ~)
+#define MOTOR_CW 10  // סיבוב עם כיוון השעון
+#define MOTOR_CCW 11 // סיבוב נגד כיוון השעון
 
-// --- Hardware Objects ---
-LiquidCrystal_I2C lcd(0x27, 16, 2);
-VL53L1X laser;
-Servo gateServo;
+// הגדרת פינים לאנקודר
+#define ENCODER_A 2
+#define ENCODER_B 3
 
-// --- Calibration & Thresholds ---
-int spinTimeMs   = 350;  // Adjust (ms) to set how far the gate swings (~90 deg)
-int queueDistCm  = 25;   // Ultrasonic detection distance (cm)
-int boothOccMm   = 200;  // Laser distance when voter is inside (< 200 mm)
-int boothClearMm = 250;  // Laser distance when booth is empty (> 250 mm)
+// יצירת אובייקט אנקודר (בהתאם לתחביר במצגת המעבדה)
+Encoder myEnc(ENCODER_B, ENCODER_A);
 
-int state = 0;
-int votesA = 0;
-int votesB = 0;
-int votesC = 0;
+// משתני מדידת זווית (440 פולסים לסיבוב מלא בערכה הפיזית)
+long encoder_count = 0;
+float current_angle = 0.0;
+const float PULSES_PER_REV = 440.0;
+
+// פרמטרי בקר ה-PID וזווית היעד (מוזנים ע"י המשתמש דרך ה-Serial Monitor)
+float Kp = 0.0;
+float Ki = 0.0;
+float Kd = 0.0;
+float target_angle = 0.0; // זווית רצויה במעלות (בטווח +-15 מעלות)
+
+// משתנים לחישוב בקרת PID דיסקרטית
+float error = 0.0;
+float prev_error = 0.0;
+float integral = 0.0;
+float derivative = 0.0;
+float pid_output = 0.0;
+
+unsigned long prev_time = 0;
+const unsigned long sample_time_ms = 20; // זמן דגימה: 20 מילישניות (50Hz)
+
+// פונקציית עזר להמרת פולסים של אנקודר למעלות
+float tick_to_deg(long tick) {
+  return tick * 360.0 / PULSES_PER_REV;
+}
 
 void setup() {
   Serial.begin(9600);
-  Wire.begin();
-  Wire.setClock(400000);
-
-  pinMode(btnPin, INPUT_PULLUP);
-  pinMode(buzzerPin, OUTPUT);
-  digitalWrite(buzzerPin, HIGH); // Active-LOW buzzer OFF
-  pinMode(ledPin, OUTPUT);
-  digitalWrite(ledPin, LOW);
-  pinMode(trigPin, OUTPUT);
-  pinMode(echoPin, INPUT);
-
-  lcd.init();
-  lcd.backlight();
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("Booting Booth...");
-
-  gateServo.attach(servoPin);
-  gateServo.write(90); // Keep 360 servo stopped on boot
-
-  IrReceiver.begin(irPin, ENABLE_LED_FEEDBACK);
-
-  laser.setTimeout(500);
-  if (!laser.init()) {
-    lcd.clear();
-    lcd.print("VL53L1X Error!");
-    Serial.println("Failed to detect VL53L1X!");
-    while (1);
-  }
-  laser.setDistanceMode(VL53L1X::Short);
-  laser.setMeasurementTimingBudget(50000);
-  laser.startContinuous(50);
-
-  showIdleScreen();
+  
+  // הגדרת פיני המנוע כיציאות
+  pinMode(enA, OUTPUT);
+  pinMode(MOTOR_CW, OUTPUT);
+  pinMode(MOTOR_CCW, OUTPUT);
+  
+  // עצירת המנוע בתחילת הריצה
+  digitalWrite(MOTOR_CW, LOW);
+  digitalWrite(MOTOR_CCW, LOW);
+  analogWrite(enA, 0);
+  
+  prev_time = millis();
+  
+  // תפריט הנחיות למשתמש ב-Serial Monitor
+  Serial.println("=== Inverted Pendulum PID Controller ===");
+  Serial.println("1. Hold pendulum upright (0 deg) and press Arduino RESET button.");
+  Serial.println("2. Enter: Kp Ki Kd TargetAngle (e.g., 15.0 0.5 1.2 3.0)");
+  Serial.println("Time(ms)\tTarget(deg)\tCurrent(deg)\tPWM");
 }
 
 void loop() {
-  int distCm = getUltrasonicCm();
-  int distMm = laser.read();
-
-  // STATE 0: Booth idle, checking ultrasonic sensor for incoming voter
-  if (state == 0) {
-    if (distCm > 0 && distCm < queueDistCm) {
-      state = 1;
-      lcd.clear();
-      lcd.setCursor(0, 0);
-      lcd.print("Voter Detected");
-      lcd.setCursor(0, 1);
-      lcd.print("Press BTN Enter");
-    }
+  // 1. קליטת פרמטרים וזווית יעד מהמשתמש בזמן אמת
+  if (Serial.available() > 0) {
+    readUserInput();
   }
 
-  // STATE 1: Voter in queue, waiting for button press (Pin 2) to open gate
-  else if (state == 1) {
-    if (distCm >= queueDistCm || distCm == 0) {
-      state = 0;
-      showIdleScreen();
-    } else if (digitalRead(btnPin) == LOW) {
-      delay(50);
-      beep(1, 150);
-      digitalWrite(ledPin, HIGH);
-      openGate();
-      state = 2;
-      lcd.clear();
-      lcd.setCursor(0, 0);
-      lcd.print("Gate Open!");
-      lcd.setCursor(0, 1);
-      lcd.print("Enter Booth...");
-      delay(400);
-    }
-  }
+  // 2. לולאת בקרה במרווחי זמן קבועים (dt)
+  unsigned long current_time = millis();
+  if (current_time - prev_time >= sample_time_ms) {
+    float dt = (current_time - prev_time) / 1000.0; // המרה לשניות
+    prev_time = current_time;
 
-  // STATE 2: Gate open, waiting for voter to step into VL53L1X laser zone
-  else if (state == 2) {
-    if (distMm > 0 && distMm < boothOccMm) {
-      closeGate();
-      beep(1, 100);
-      state = 3;
-      IrReceiver.resume();
-      lcd.clear();
-      lcd.setCursor(0, 0);
-      lcd.print("Select Candidate");
-      lcd.setCursor(0, 1);
-      lcd.print("1:A   2:B   3:C");
-    }
-  }
+    // קריאת מיקום האנקודר והמרה לזווית במעלות
+    encoder_count = myEnc.read();
+    current_angle = tick_to_deg(encoder_count);
 
-  // STATE 3: Voter inside booth, listening for IR remote vote (1, 2, or 3)
-  else if (state == 3) {
-    if (distMm > boothClearMm) {
-      digitalWrite(ledPin, LOW);
-      closeGate();
-      state = 0;
-      showIdleScreen();
-      return;
-    }
+    // חישוב אות השגיאה: e(t) = r(t) - y(t)
+    error = target_angle - current_angle;
 
-    if (IrReceiver.decode()) {
-      uint16_t cmd = IrReceiver.decodedIRData.command;
-      Serial.print("IR Command HEX: 0x");
-      Serial.println(cmd, HEX);
+    // חישוב הרכיב האינטגרלי (עם הגבלת Anti-Windup למניעת רוויה)
+    integral += error * dt;
+    integral = constrain(integral, -100.0, 100.0);
 
-      bool validVote = false;
-      String choice = "";
+    // חישוב הרכיב הדיפרנציאלי (נגזרת השגיאה)
+    derivative = (error - prev_error) / dt;
 
-      if (cmd == 0x45 || cmd == 0xC) {
-        votesA++;
-        choice = "Candidate A";
-        validVote = true;
-      } else if (cmd == 0x46 || cmd == 0x18) {
-        votesB++;
-        choice = "Candidate B";
-        validVote = true;
-      } else if (cmd == 0x47 || cmd == 0x5E) {
-        votesC++;
-        choice = "Candidate C";
-        validVote = true;
-      }
+    // חישוב אות הבקרה הכולל
+    pid_output = (Kp * error) + (Ki * integral) + (Kd * derivative);
 
-      IrReceiver.resume();
+    // שליחת הפקודה למנוע
+    driveMotor(pid_output);
 
-      if (validVote) {
-        beep(2, 120);
-        lcd.clear();
-        lcd.setCursor(0, 0);
-        lcd.print("Voted: " + choice);
-        lcd.setCursor(0, 1);
-        lcd.print("Exit Gate Open");
+    // שמירת השגיאה הנוכחית לצעד הבא
+    prev_error = error;
 
-        printResultsSerial();
-        openGate();
-        state = 4;
-        delay(800);
-      }
-    }
-  }
-
-  // STATE 4: Vote recorded, waiting for voter to leave laser zone
-  else if (state == 4) {
-    if (distMm > boothClearMm) {
-      delay(400);
-      closeGate();
-      digitalWrite(ledPin, LOW);
-      beep(1, 200);
-      state = 0;
-      showIdleScreen();
-    }
-  }
-
-  delay(50);
-}
-
-// --- 360-Degree Gate Control ---
-void openGate() {
-  gateServo.write(125); // Spin open
-  delay(spinTimeMs);
-  gateServo.write(90);  // Stop
-}
-
-void closeGate() {
-  gateServo.write(55);  // Spin closed
-  delay(spinTimeMs);
-  gateServo.write(90);  // Stop
-}
-
-// --- Other Helpers ---
-int getUltrasonicCm() {
-  digitalWrite(trigPin, LOW);
-  delayMicroseconds(2);
-  digitalWrite(trigPin, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(trigPin, LOW);
-  long duration = pulseIn(echoPin, HIGH, 25000);
-  if (duration == 0) return 0;
-  return duration * 0.034 / 2;
-}
-
-void beep(int times, int durationMs) {
-  for (int i = 0; i < times; i++) {
-    digitalWrite(buzzerPin, LOW);
-    delay(durationMs);
-    digitalWrite(buzzerPin, HIGH);
-    if (i < times - 1) delay(100);
+    // 3. הדפסת נתונים למסך לצורך תיעוד ושרטוט גרפים בדו"ח
+    Serial.print(current_time);
+    Serial.print("\t");
+    Serial.print(target_angle);
+    Serial.print("\t");
+    Serial.print(current_angle, 2);
+    Serial.print("\t");
+    Serial.println(constrain((int)pid_output, -255, 255));
   }
 }
 
-void showIdleScreen() {
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("Voting Booth");
-  lcd.setCursor(0, 1);
-  lcd.print("Status: READY");
+// פונקציה לשליטה בכיוון הסיבוב ובמהירות המנוע (PWM)
+void driveMotor(float control_signal) {
+  int pwm_val = constrain((int)abs(control_signal), 0, 255);
+
+  if (control_signal > 0) {
+    // סיבוב עם כיוון השעון
+    digitalWrite(MOTOR_CW, HIGH);
+    digitalWrite(MOTOR_CCW, LOW);
+  } else if (control_signal < 0) {
+    // סיבוב נגד כיוון השעון
+    digitalWrite(MOTOR_CW, LOW);
+    digitalWrite(MOTOR_CCW, HIGH);
+  } else {
+    // עצירת מנוע
+    digitalWrite(MOTOR_CW, LOW);
+    digitalWrite(MOTOR_CCW, LOW);
+  }
+
+  analogWrite(enA, pwm_val);
 }
 
-void printResultsSerial() {
-  Serial.println("--- LIVE TALLY ---");
-  Serial.print("A: "); Serial.print(votesA);
-  Serial.print(" | B: "); Serial.print(votesB);
-  Serial.print(" | C: "); Serial.println(votesC);
+// פונקציה לקליטת ערכי PID וזווית יעד מהמשתמש
+void readUserInput() {
+  float new_Kp = Serial.parseFloat();
+  float new_Ki = Serial.parseFloat();
+  float new_Kd = Serial.parseFloat();
+  float new_target = Serial.parseFloat();
+
+  // ניקוי שאריות מהבאפר (כמו תו Enter)
+  while (Serial.available() > 0) {
+    Serial.read();
+  }
+
+  // בדיקה שזווית היעד נמצאת בתחום המותר (+-15 מעלות)
+  if (new_target >= -15.0 && new_target <= 15.0) {
+    Kp = new_Kp;
+    Ki = new_Ki;
+    Kd = new_Kd;
+    target_angle = new_target;
+    
+    // איפוס האינטגרל בכל עדכון פרמטרים
+    integral = 0.0;
+    
+    Serial.print("Updated -> Kp: "); Serial.print(Kp);
+    Serial.print(" | Ki: "); Serial.print(Ki);
+    Serial.print(" | Kd: "); Serial.print(Kd);
+    Serial.print(" | Target: "); Serial.println(target_angle);
+  } else {
+    Serial.println("Error: Target angle must be between -15 and +15 degrees.");
+  }
 }
